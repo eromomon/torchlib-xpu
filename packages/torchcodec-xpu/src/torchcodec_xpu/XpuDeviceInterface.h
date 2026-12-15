@@ -87,6 +87,7 @@ class XpuDeviceInterface : public DeviceInterface {
   void ensure_cpu_interface();
 
   torch::stable::Tensor AVFrameToTensor(const UniqueAVFrame& frame);
+  torch::stable::Tensor copy_vaapi_surface(UniqueAVFrame& frame);
 
   // Optimized conversion. Return value indicates if conversion was
   // successfull.

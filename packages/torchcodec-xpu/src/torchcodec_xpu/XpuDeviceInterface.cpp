@@ -237,6 +237,43 @@ UniqueAVFrame allocNV12Frame(
 
 } // namespace xpu
 
+namespace {
+  struct OwnedFrameStorage {
+    torch::stable::Tensor storage;
+  };
+
+  char owned_frame_storage_tag;
+
+  void free_owned_storage(void*, uint8_t* data){
+    delete reinterpret_cast<OwnedFrameStorage*>(data);
+  }
+
+  void attach_storage(AVFrame& frame, torch::stable::Tensor storage){
+    TORCH_CHECK(frame.opaque_ref == nullptr, "Frame already has attached storage");
+
+    auto owner = std::make_unique<OwnedFrameStorage>(
+        OwnedFrameStorage{std::move(storage)});
+
+    AVBufferRef* ref = av_buffer_create(
+      reinterpret_cast<uint8_t*>(owner.get()),
+      sizeof(OwnedFrameStorage),
+      free_owned_storage,
+      &owned_frame_storage_tag,
+      0);
+    TORCH_CHECK(ref != nullptr, "Failed to attach standalone frame storage");
+    owner.release();
+    frame.opaque_ref = ref;
+  }
+
+  OwnedFrameStorage* owned_storage(const AVFrame& frame){
+    if (!frame.opaque_ref || av_buffer_get_opaque(frame.opaque_ref) != &owned_frame_storage_tag) {
+      return nullptr;
+    }
+    return reinterpret_cast<OwnedFrameStorage*>(frame.opaque_ref->data);
+  }
+
+} // namespace
+
 char uploaded_frame_tag;
 struct SoftwareFrameStorage {
   torch::stable::Tensor bytes;
@@ -458,70 +495,64 @@ VADisplay getVaDisplayFromAV(AVFrame* avFrame) {
   return vactx->display;
 }
 
+torch::stable::Tensor XpuDeviceInterface::copy_vaapi_surface(UniqueAVFrame& frame){
+  TORCH_CHECK(frame && frame->format == AV_PIX_FMT_VAAPI && frame->hw_frames_ctx, 
+    "Expected a VAAPI frame with a hardware frame context");
+  TORCH_CHECK(frame->opaque_ref == nullptr, "Cannot replace existing opaque_ref frame");
+  const auto* context = reinterpret_cast<const AVHWFramesContext*>(frame->hw_frames_ctx->data);
+  const auto format = context->sw_format;
+  TORCH_CHECK(format == AV_PIX_FMT_NV12 || format == AV_PIX_FMT_P010LE,
+    "Unsupported VAAPI surface format");
+  
+  UniqueAVFrame cpu_frame(av_frame_alloc());
+  TORCH_CHECK(cpu_frame != nullptr, "Failed to allocate CPU frame");
+  cpu_frame->format = format;
+  int status = av_hwframe_transfer_data(cpu_frame.get(), frame.get(), 0);
+  TORCH_CHECK(status >= 0, "VAAPI download failed", get_ffmpeg_error_string_from_error_code(status));
+
+  const int size = av_image_get_buffer_size(format, cpu_frame->width, cpu_frame->height, 1);
+  TORCH_CHECK(size > 0, "Invalid standalone frame dimensions");
+  auto staging = torch::stable::empty({size}, kStableUInt8, std::nullopt, StableDevice(kStableCPU));
+  status = av_image_copy_to_buffer(static_cast<uint8_t*>(staging.mutable_data_ptr()), size,
+      cpu_frame->data, cpu_frame->linesize, format, frame->width, frame->height, 1);
+  TORCH_CHECK(status == size, "Failed to copy downloaded frame");
+
+  auto storage = torch::stable::to(staging, device_);
+  c10::xpu::getCurrentXPUStream(device_.index()).synchronize();
+
+  UniqueAVFrame output(av_frame_alloc());
+  TORCH_CHECK(output != nullptr, "Failed to allocate standalone frame");
+  status = av_frame_copy_props(output.get(), frame.get());
+  TORCH_CHECK(status >= 0, "Failed to copy frame properties");
+  output->format = format;
+  output->width = frame->width;
+  output->height = frame->height;
+  status = av_image_fill_arrays(
+    output->data, output->linesize, static_cast<uint8_t*>(storage.mutable_data_ptr()),
+    format, output->width, output->height, 1);
+  TORCH_CHECK(status == size, "Invalid standalone frame layout");
+
+  frame = std::move(output);
+  return storage;
+}
+
 void XpuDeviceInterface::make_frame_standalone(UniqueAVFrame& frame) {
   TORCH_CHECK(frame != nullptr, "Decoded frame is null");
-  if (uploaded_storage(*frame) != nullptr) {
-    return;
-  }
   if (frame->format == AV_PIX_FMT_VAAPI){
-    TORCH_CHECK(frame->hw_frames_ctx != nullptr, "VAAPI frame has no hardware frame context");
-    const auto* context = reinterpret_cast<AVHWFramesContext*>(frame->hw_frames_ctx->data);
-    TORCH_CHECK(context->sw_format == AV_PIX_FMT_NV12, "Expected NV12 software format for VAAPI frame");
-    return;
+    auto storage = copy_vaapi_surface(frame);
+    attach_storage(*frame, std::move(storage));
+  } else {
+    TORCH_CHECK(xpu::cpu_fallback(), "CPU fallback not allowed for software-decoded frames");
+    frame = upload_software_frame(*frame, device_);
   }
-  TORCH_CHECK(xpu::cpu_fallback(), "CPU fallback not allowed for software-decoded frames");
-  frame = upload_software_frame(*frame, device_);
+  
 }
 
 std::optional<torch::stable::Tensor> XpuDeviceInterface::get_frame_storage(
   const AVFrame& frame) const {
-    if (auto* storage = uploaded_storage(frame)) return storage->bytes;
-    TORCH_CHECK(frame.format == AV_PIX_FMT_VAAPI && frame.hw_frames_ctx, 
-      "Expected a VAAPI frame with a hardware frame context");
-    auto owner = std::make_shared<StandaloneVaapiImport>();
-    owner->frame.reset(av_frame_clone(&frame));
-    TORCH_CHECK(owner->frame != nullptr, "Failed to clone VAAPI frame");
-    auto display = getVaDisplayFromAV(owner->frame.get());
-    auto surface = static_cast<VASurfaceID>(reinterpret_cast<uintptr_t>(frame.data[3]));
-    TORCH_CHECK(vaSyncSurface(display, surface) == VA_STATUS_SUCCESS, "Failed to sync VAAPI surface");
-    TORCH_CHECK(vaExportSurfaceHandle(display, surface,
-        VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2, VA_EXPORT_SURFACE_READ_ONLY,
-        &owner->descriptor) == VA_STATUS_SUCCESS, "Failed to export VAAPI surface");
-    TORCH_CHECK(owner->descriptor.num_objects == 1, "Expected single DMA-BUF allocation");
-    
-    sycl::queue queue = c10::xpu::getCurrentXPUStream(device_.index());
-    ze_device_handle_t native_device{};
-
-    queue
-      .submit([&](sycl::handler& cgh) {
-        cgh.host_task([&](const sycl::interop_handle& ih) {
-          owner->context = ih.get_native_context<sycl::backend::ext_oneapi_level_zero>();
-          native_device = ih.get_native_device<sycl::backend::ext_oneapi_level_zero>();
-        });
-      })
-      .wait();
-
-    ze_external_memory_import_fd_t import{};
-    import.stype = ZE_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMPORT_FD;
-    import.flags = ZE_EXTERNAL_MEMORY_TYPE_FLAG_DMA_BUF;
-    // import.fd = owner->descriptor.objects[0].fd;
-    ze_device_mem_alloc_desc_t allocation{};
-    allocation.stype = ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC;
-    allocation.pNext = &import;
-    auto size = static_cast<int64_t>(owner->descriptor.objects[0].size);
-
-    const int fd = owner->descriptor.objects[0].fd;
-    import.fd = fd;
-    const ze_result_t result = zeMemAllocDevice(
-      owner->context, &allocation, size, 0, 
-      native_device, &owner->pointer);
-
-    TORCH_CHECK(result == ZE_RESULT_SUCCESS, "DMA-BUF import failed");
-    close(fd);
-    owner->descriptor.objects[0].fd = -1;
-    
-    return torch::stable::from_blob(owner->pointer, {size}, {1}, 
-      device_, kStableUInt8, [owner](void*) {});    
+    auto* owned = owned_storage(frame);
+    TORCH_CHECK(owned != nullptr, "Frame has not standalone storage");
+    return owned->storage;
   }
 
 struct xpuManagerCtx {
@@ -624,16 +655,22 @@ void XpuDeviceInterface::convert_av_frame_to_frame_output(
     ensure_cpu_interface();
 
     FrameOutput cpuFrameOutput;
-    // cpu_interface_->convert_av_frame_to_frame_output(av_frame, cpuFrameOutput);
-
     UniqueAVFrame downloaded;
     const AVFrame* input = &av_frame;
-    if (auto* storage = uploaded_storage(av_frame)) {
+    if (auto* owned = owned_storage(av_frame)) {
+      TORCH_CHECK(av_frame.format == AV_PIX_FMT_NV12 || av_frame.format == AV_PIX_FMT_P010LE,
+        "Unsuported Standalone XPU frame format");
+      SoftwareFrameStorage storage{
+        owned->storage,
+        av_frame.opaque};
+      downloaded = download_software_frame(av_frame, storage);
+      input = downloaded.get();
+    } else if (auto* storage = uploaded_storage(av_frame)) {
       downloaded = download_software_frame(av_frame, *storage);
       input = downloaded.get();
     }
-    cpu_interface_->convert_av_frame_to_frame_output(*input, cpuFrameOutput);
 
+    cpu_interface_->convert_av_frame_to_frame_output(*input, cpuFrameOutput);
 
     // Finally, we need to send the frame back to the GPU. Note that the
     // pre-allocated tensor is on the GPU, so we can't send that to the CPU
